@@ -15,7 +15,7 @@ from polymarket._internal.environment import PRODUCTION_CONFIG
 from polymarket._internal.wallet import derive_uups_deposit_wallet_address
 from polymarket.clients._transport import SyncTransport
 from polymarket.errors import RequestRejectedError, UserInputError
-from polymarket.models.clob.order_response import AcceptedOrder
+from polymarket.models.clob.order_response import AcceptedOrder, RejectedOrder
 from polymarket.models.types import TokenId
 
 PRIVATE_KEY = "0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80"
@@ -500,3 +500,125 @@ def test_cancel_market_orders_sends_filters_in_body() -> None:
 def test_cancel_market_orders_requires_market_or_token() -> None:
     with pytest.raises(UserInputError, match="market or asset_id"), _make_client() as client:
         client.cancel_market_orders()
+
+
+@pytest.mark.parametrize(
+    ("error_message", "expected_code"),
+    [
+        (
+            "no orders found to match with FAK order. "
+            "FAK orders are partially filled or killed if no match is found.",
+            "fak_not_filled",
+        ),
+        (
+            "order couldn't be fully filled. FOK orders are fully filled or killed.",
+            "fok_not_filled",
+        ),
+        ("invalid post-only order: order crosses book", "post_only_would_cross"),
+        ("not enough balance / allowance", "not_enough_balance"),
+    ],
+)
+def test_sync_post_order_maps_http_400_order_rejections(
+    error_message: str, expected_code: str
+) -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        path = urlparse(str(request.url)).path
+        if path == "/order" and request.method == "POST":
+            return httpx.Response(400, json={"error": error_message}, request=request)
+        return httpx.Response(404, json={"error": "not mocked"}, request=request)
+
+    with _make_client() as client:
+        _install_clob(client, _routed_handler([], _public_routes()))
+        _install_secure_clob(client, httpx.MockTransport(handler))
+        signed = client.create_limit_order(token_id="8501497", price="0.5", size="10", side="BUY")
+        result = client.post_order(signed)
+
+    assert result == RejectedOrder(code=expected_code, message=error_message)  # type: ignore[arg-type]
+
+
+def test_sync_place_limit_and_market_orders_return_rejected_on_http_400() -> None:
+    fok_msg = "order couldn't be fully filled. FOK orders are fully filled or killed."
+    public_routes = {
+        **_public_routes(),
+        "/book": {
+            "asset_id": "8501497",
+            "market": "0xMARKET",
+            "bids": [],
+            "asks": [{"price": "0.55", "size": "100"}],
+            "min_order_size": "1",
+            "tick_size": "0.01",
+            "neg_risk": False,
+            "hash": "0xhash",
+            "timestamp": "0",
+        },
+    }
+
+    def clob_handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200, json=public_routes[urlparse(str(request.url)).path], request=request
+        )
+
+    def secure_post_only(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            400,
+            json={"error": "invalid post-only order: order crosses book"},
+            request=request,
+        )
+
+    def secure_fok(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(400, json={"error": fok_msg}, request=request)
+
+    with _make_client() as client:
+        _install_clob(client, httpx.MockTransport(clob_handler))
+        _install_secure_clob(client, httpx.MockTransport(secure_post_only))
+        limit_res = client.place_limit_order(
+            token_id="8501497", price="0.5", size="10", side="BUY", post_only=True
+        )
+        _install_secure_clob(client, httpx.MockTransport(secure_fok))
+        market_res = client.place_market_order(
+            token_id="8501497", side="BUY", amount="10", order_type="FOK"
+        )
+
+    assert limit_res == RejectedOrder(
+        code="post_only_would_cross",
+        message="invalid post-only order: order crosses book",
+    )
+    assert market_res == RejectedOrder(code="fok_not_filled", message=fok_msg)
+
+
+def test_sync_post_order_reraises_unknown_400_and_503_post_only_restriction() -> None:
+    with _make_client() as client:
+        _install_clob(client, _routed_handler([], _public_routes()))
+        _install_secure_clob(
+            client,
+            httpx.MockTransport(
+                lambda request: httpx.Response(
+                    400, json={"error": "invalid signature"}, request=request
+                )
+            ),
+        )
+        signed = client.create_limit_order(token_id="8501497", price="0.5", size="10", side="BUY")
+        with pytest.raises(RequestRejectedError, match="invalid signature") as exc_info:
+            client.post_order(signed)
+        assert exc_info.value.status == 400
+
+    with _make_client() as client:
+        _install_clob(client, _routed_handler([], _public_routes()))
+        _install_secure_clob(
+            client,
+            httpx.MockTransport(
+                lambda request: httpx.Response(
+                    503,
+                    json={
+                        "error": "post-only mode: only post-only orders and cancels are allowed",
+                        "code": "post_only_mode",
+                    },
+                    request=request,
+                )
+            ),
+        )
+        signed = client.create_limit_order(token_id="8501497", price="0.5", size="10", side="BUY")
+        with pytest.raises(RequestRejectedError, match="post-only mode") as exc_info:
+            client.post_order(signed)
+        assert exc_info.value.status == 503
+        assert exc_info.value.restriction == "post_only"

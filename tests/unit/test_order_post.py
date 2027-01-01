@@ -7,11 +7,12 @@ import pytest
 from polymarket._internal.actions.orders.post import (
     build_post_order_request,
     build_post_orders_request,
+    classify_order_rejection,
     parse_order_response,
     parse_order_responses,
 )
 from polymarket._internal.actions.orders.types import BYTES32_ZERO
-from polymarket.errors import UnexpectedResponseError, UserInputError
+from polymarket.errors import RequestRejectedError, UnexpectedResponseError, UserInputError
 from polymarket.models.clob.order_response import AcceptedOrder, RawOrderResponse, RejectedOrder
 from polymarket.models.clob.orders import SignedOrder
 from polymarket.models.types import TokenId
@@ -331,3 +332,55 @@ def test_parse_order_responses_maps_batch_post_only_rejections() -> None:
 def test_parse_order_responses_rejects_non_list() -> None:
     with pytest.raises(UnexpectedResponseError):
         parse_order_responses({"not": "a list"})
+
+
+@pytest.mark.parametrize(
+    ("message", "expected_code"),
+    [
+        (
+            "no orders found to match with FAK order. "
+            "FAK orders are partially filled or killed if no match is found.",
+            "fak_not_filled",
+        ),
+        (
+            "order couldn't be fully filled. FOK orders are fully filled or killed.",
+            "fok_not_filled",
+        ),
+        ("invalid post-only order: order crosses book", "post_only_would_cross"),
+        (
+            "post-only mode: only post-only orders and cancels are allowed",
+            "post_only_mode",
+        ),
+        ("the market is not yet ready to process new orders", "market_not_ready"),
+        ("invalid nonce", "invalid_nonce"),
+        ("invalid expiration", "invalid_expiration"),
+        ("not enough balance / allowance", "not_enough_balance"),
+    ],
+)
+def test_classify_order_rejection_maps_known_http_400_messages(
+    message: str, expected_code: str
+) -> None:
+    error = RequestRejectedError(message, status=400)
+    rejected = classify_order_rejection(error)
+    assert rejected == RejectedOrder(code=expected_code, message=message)  # type: ignore[arg-type]
+
+
+def test_classify_order_rejection_ignores_unknown_400_and_non_400() -> None:
+    assert classify_order_rejection(RequestRejectedError("invalid signature", status=400)) is None
+    assert (
+        classify_order_rejection(
+            RequestRejectedError("invalid post-only order: order crosses book", status=500)
+        )
+        is None
+    )
+    assert (
+        classify_order_rejection(
+            RequestRejectedError(
+                "post-only mode: only post-only orders and cancels are allowed",
+                status=503,
+                code="post_only_mode",
+                restriction="post_only",
+            )
+        )
+        is None
+    )

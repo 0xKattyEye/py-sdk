@@ -32,6 +32,7 @@ _FAK_NOT_FILLED_MSG = (
     "no orders found to match with FAK order. "
     "FAK orders are partially filled or killed if no match is found."
 )
+_BALANCE_ALLOWANCE_SUBSTRING = "not enough balance / allowance"
 
 _ERROR_MSG_TO_CODE: dict[str, OrderResponseErrorCode] = {
     "the market is not yet ready to process new orders": "market_not_ready",
@@ -149,14 +150,21 @@ def _is_accepted(raw: RawOrderResponse) -> bool:
     )
 
 
+def infer_order_error_code(message: str) -> OrderResponseErrorCode | None:
+    mapped = _ERROR_MSG_TO_CODE.get(message)
+    if mapped is not None:
+        return mapped
+    if _BALANCE_ALLOWANCE_SUBSTRING in message:
+        return "not_enough_balance"
+    return None
+
+
 def _infer_error_code(raw: RawOrderResponse) -> OrderResponseErrorCode:
     if raw.status == "unmatched":
         return "unmatched"
-    mapped = _ERROR_MSG_TO_CODE.get(raw.error_msg)
-    if mapped is not None:
-        return mapped
-    if "not enough balance / allowance" in raw.error_msg:
-        return "not_enough_balance"
+    inferred = infer_order_error_code(raw.error_msg)
+    if inferred is not None:
+        return inferred
     if raw.status == "canceled":
         return "canceled"
     return "unknown"
@@ -169,5 +177,6 @@ __all__ = [
     "OrderResponseErrorCode",
     "RawOrderResponse",
     "RejectedOrder",
+    "infer_order_error_code",
     "normalize_order_response",
 ]

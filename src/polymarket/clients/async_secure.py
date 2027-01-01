@@ -3880,9 +3880,14 @@ class AsyncSecureClient:
         path, payload = _post_actions.build_post_order_request(
             signed_order, owner_api_key=self._ctx.credentials.key
         )
-        return _post_actions.parse_order_response(
-            await self._ctx.secure_clob.post_json(path, json=payload)
-        )
+        try:
+            data = await self._ctx.secure_clob.post_json(path, json=payload)
+        except RequestRejectedError as error:
+            rejected = _post_actions.classify_order_rejection(error)
+            if rejected is not None:
+                return rejected
+            raise
+        return _post_actions.parse_order_response(data)
 
     async def post_orders(self, signed_orders: Sequence[SignedOrder]) -> tuple[OrderResponse, ...]:
         """Post multiple signed orders for the authenticated account."""

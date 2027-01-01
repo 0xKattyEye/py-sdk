@@ -3,10 +3,12 @@ from typing import Any
 
 from pydantic import TypeAdapter, ValidationError
 
-from polymarket.errors import UnexpectedResponseError, UserInputError
+from polymarket.errors import RequestRejectedError, UnexpectedResponseError, UserInputError
 from polymarket.models.clob.order_response import (
     OrderResponse,
     RawOrderResponse,
+    RejectedOrder,
+    infer_order_error_code,
     normalize_order_response,
 )
 from polymarket.models.clob.orders import SignedOrder
@@ -54,6 +56,16 @@ def parse_order_responses(data: object) -> tuple[OrderResponse, ...]:
     return tuple(normalize_order_response(item) for item in raw_items)
 
 
+def classify_order_rejection(error: RequestRejectedError) -> RejectedOrder | None:
+    if error.status != 400:
+        return None
+    message = str(error)
+    code = infer_order_error_code(message)
+    if code is None:
+        return None
+    return RejectedOrder(code=code, message=message)
+
+
 def _build_send_order_payload(order: SignedOrder, *, owner_api_key: str) -> dict[str, Any]:
     if order.post_only and order.order_type not in ("GTC", "GTD"):
         raise UserInputError("post-only orders are only supported for GTC and GTD order types.")
@@ -85,6 +97,7 @@ def _build_send_order_payload(order: SignedOrder, *, owner_api_key: str) -> dict
 __all__ = [
     "build_post_order_request",
     "build_post_orders_request",
+    "classify_order_rejection",
     "parse_order_response",
     "parse_order_responses",
 ]

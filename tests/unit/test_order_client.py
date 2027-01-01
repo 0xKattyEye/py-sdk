@@ -12,7 +12,7 @@ from polymarket import ApiKeyCreds, AsyncSecureClient
 from polymarket._internal.actions.orders.cache import AsyncOrderMetadataCache
 from polymarket.clients._transport import AsyncTransport
 from polymarket.errors import RequestRejectedError, UnexpectedResponseError, UserInputError
-from polymarket.models.clob.order_response import AcceptedOrder
+from polymarket.models.clob.order_response import AcceptedOrder, RejectedOrder
 
 PRIVATE_KEY = "0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80"
 SIGNER_ADDRESS = "0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266"
@@ -693,3 +693,159 @@ def test_cancel_market_orders_requires_market_or_asset() -> None:
 
     with pytest.raises(UserInputError, match="market or asset_id"):
         asyncio.run(run())
+
+
+@pytest.mark.parametrize(
+    ("error_message", "expected_code"),
+    [
+        (
+            "no orders found to match with FAK order. "
+            "FAK orders are partially filled or killed if no match is found.",
+            "fak_not_filled",
+        ),
+        (
+            "order couldn't be fully filled. FOK orders are fully filled or killed.",
+            "fok_not_filled",
+        ),
+        ("invalid post-only order: order crosses book", "post_only_would_cross"),
+        ("not enough balance / allowance", "not_enough_balance"),
+    ],
+)
+def test_async_post_order_maps_http_400_order_rejections(
+    error_message: str, expected_code: str
+) -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        path = urlparse(str(request.url)).path
+        if path == "/order" and request.method == "POST":
+            return httpx.Response(400, json={"error": error_message}, request=request)
+        return httpx.Response(404, json={"error": "not mocked"}, request=request)
+
+    async def run() -> Any:
+        client = await _make_client()
+        try:
+            _install_clob(client, _routed_handler([], _public_routes()))
+            _install_secure_clob(client, httpx.MockTransport(handler))
+            signed = await client.create_limit_order(
+                token_id="8501497", price="0.5", size="10", side="BUY"
+            )
+            return await client.post_order(signed)
+        finally:
+            await client.close()
+
+    result = asyncio.run(run())
+    assert result == RejectedOrder(code=expected_code, message=error_message)  # type: ignore[arg-type]
+
+
+def test_async_place_limit_and_market_orders_return_rejected_on_http_400() -> None:
+    fak_msg = (
+        "no orders found to match with FAK order. "
+        "FAK orders are partially filled or killed if no match is found."
+    )
+    public_routes = {
+        **_public_routes(),
+        "/book": {
+            "asset_id": "8501497",
+            "market": "0xMARKET",
+            "bids": [],
+            "asks": [{"price": "0.55", "size": "100"}],
+            "min_order_size": "1",
+            "tick_size": "0.01",
+            "neg_risk": False,
+            "hash": "0xhash",
+            "timestamp": "0",
+        },
+    }
+
+    def clob_handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200, json=public_routes[urlparse(str(request.url)).path], request=request
+        )
+
+    def secure_handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            400,
+            json={"error": "invalid post-only order: order crosses book"},
+            request=request,
+        )
+
+    def secure_fak_handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(400, json={"error": fak_msg}, request=request)
+
+    async def run() -> tuple[Any, Any, Any]:
+        client = await _make_client()
+        try:
+            _install_clob(client, httpx.MockTransport(clob_handler))
+            _install_secure_clob(client, httpx.MockTransport(secure_handler))
+            limit_res = await client.place_limit_order(
+                token_id="8501497", price="0.5", size="10", side="BUY", post_only=True
+            )
+            _install_secure_clob(client, httpx.MockTransport(secure_fak_handler))
+            market_res = await client.place_market_order(
+                token_id="8501497", side="BUY", amount="10"
+            )
+            signed = await client.create_limit_order(
+                token_id="8501497", price="0.5", size="10", side="BUY", post_only=True
+            )
+            _install_secure_clob(client, httpx.MockTransport(secure_handler))
+            post_res = await client.post_order(signed)
+            return limit_res, market_res, post_res
+        finally:
+            await client.close()
+
+    limit_res, market_res, post_res = asyncio.run(run())
+    assert limit_res == RejectedOrder(
+        code="post_only_would_cross",
+        message="invalid post-only order: order crosses book",
+    )
+    assert market_res == RejectedOrder(code="fak_not_filled", message=fak_msg)
+    assert post_res == RejectedOrder(
+        code="post_only_would_cross",
+        message="invalid post-only order: order crosses book",
+    )
+
+
+def test_async_post_order_reraises_unknown_400_and_503_post_only_restriction() -> None:
+    def handler_unknown(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(400, json={"error": "invalid signature"}, request=request)
+
+    def handler_post_only_503(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            503,
+            json={
+                "error": "post-only mode: only post-only orders and cancels are allowed",
+                "code": "post_only_mode",
+            },
+            request=request,
+        )
+
+    async def run_unknown() -> None:
+        client = await _make_client()
+        try:
+            _install_clob(client, _routed_handler([], _public_routes()))
+            _install_secure_clob(client, httpx.MockTransport(handler_unknown))
+            signed = await client.create_limit_order(
+                token_id="8501497", price="0.5", size="10", side="BUY"
+            )
+            with pytest.raises(RequestRejectedError, match="invalid signature") as exc_info:
+                await client.post_order(signed)
+            assert exc_info.value.status == 400
+        finally:
+            await client.close()
+
+    async def run_503() -> None:
+        client = await _make_client()
+        try:
+            _install_clob(client, _routed_handler([], _public_routes()))
+            _install_secure_clob(client, httpx.MockTransport(handler_post_only_503))
+            signed = await client.create_limit_order(
+                token_id="8501497", price="0.5", size="10", side="BUY"
+            )
+            with pytest.raises(RequestRejectedError, match="post-only mode") as exc_info:
+                await client.post_order(signed)
+            assert exc_info.value.status == 503
+            assert exc_info.value.restriction == "post_only"
+        finally:
+            await client.close()
+
+    asyncio.run(run_unknown())
+    asyncio.run(run_503())
