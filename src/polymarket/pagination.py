@@ -113,7 +113,10 @@ class Paginator(Generic[T]):
 
     def from_cursor(self, cursor: str | None) -> Paginator[T]:
         if cursor is None:
-            return cast(Paginator[T], _EmptyPaginator())
+            return cast(
+                Paginator[T],
+                _EmptyPaginator(cast(Callable[[str | None], Page[object]], self._fetch)),
+            )
         return Paginator(self._fetch, initial_cursor=cursor)
 
     def __iter__(self) -> Iterator[Page[T]]:
@@ -189,7 +192,12 @@ class AsyncPaginator(Generic[T]):
 
     def from_cursor(self, cursor: str | None) -> AsyncPaginator[T]:
         if cursor is None:
-            return cast(AsyncPaginator[T], _EmptyAsyncPaginator())
+            return cast(
+                AsyncPaginator[T],
+                _EmptyAsyncPaginator(
+                    cast(Callable[[str | None], Awaitable[Page[object]]], self._fetch)
+                ),
+            )
         return AsyncPaginator(self._fetch, initial_cursor=cursor)
 
     def __aiter__(self) -> AsyncIterator[Page[T]]:
@@ -310,8 +318,8 @@ async def _drain_async_paginator(
 
 
 class _EmptyPaginator(Paginator[object]):
-    def __init__(self) -> None:
-        super().__init__(fetch=_empty_sync_fetch, initial_cursor=None)
+    def __init__(self, fetch: Callable[[str | None], Page[object]] | None = None) -> None:
+        super().__init__(fetch=fetch or _empty_sync_fetch, initial_cursor=None)
 
     def first_page(self) -> Page[object]:
         return Page(items=(), has_more=False)
@@ -326,8 +334,10 @@ class _EmptyPaginator(Paginator[object]):
 
 
 class _EmptyAsyncPaginator(AsyncPaginator[object]):
-    def __init__(self) -> None:
-        super().__init__(fetch=_empty_async_fetch, initial_cursor=None)
+    def __init__(
+        self, fetch: Callable[[str | None], Awaitable[Page[object]]] | None = None
+    ) -> None:
+        super().__init__(fetch=fetch or _empty_async_fetch, initial_cursor=None)
 
     async def first_page(self) -> Page[object]:
         return Page(items=(), has_more=False)

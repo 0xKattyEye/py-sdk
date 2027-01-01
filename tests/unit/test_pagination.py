@@ -503,6 +503,31 @@ def test_paginator_from_cursor_none_yields_empty() -> None:
     assert fetch_count[0] == 0
 
 
+def test_paginator_from_cursor_none_preserves_fetch_for_later_resume() -> None:
+    requested: list[str | None] = []
+
+    def fetch(cursor: str | None) -> Page[int]:
+        requested.append(cursor)
+        if cursor is None:
+            return Page(items=(1,), has_more=True, next_cursor="second")
+        if cursor == "second":
+            return Page(items=(2,), has_more=False)
+        raise AssertionError(f"unexpected cursor: {cursor!r}")
+
+    paginator = Paginator[int](fetch=fetch)
+    saved = paginator.first_page().next_cursor
+    assert saved == "second"
+    empty = paginator.from_cursor(None)
+    assert empty.first_page() == Page(items=(), has_more=False)
+    assert list(empty) == []
+    assert requested == [None]
+
+    resumed = empty.from_cursor(saved)
+    assert list(resumed.iter_items()) == [2]
+    assert requested == [None, "second"]
+    assert list(empty.from_cursor(None).from_cursor(saved).iter_items()) == [2]
+
+
 def test_async_paginator_iteration_walks_all_pages() -> None:
     pages = [
         Page(items=(1, 2), has_more=True, next_cursor="c1"),
@@ -650,6 +675,40 @@ def test_async_paginator_from_cursor_none_yields_empty() -> None:
     assert page.items == ()
     assert page.has_more is False
     assert fetch_count[0] == 0
+
+
+def test_async_paginator_from_cursor_none_preserves_fetch_for_later_resume() -> None:
+    requested: list[str | None] = []
+
+    async def fetch(cursor: str | None) -> Page[int]:
+        requested.append(cursor)
+        if cursor is None:
+            return Page(items=(1,), has_more=True, next_cursor="second")
+        if cursor == "second":
+            return Page(items=(2,), has_more=False)
+        raise AssertionError(f"unexpected cursor: {cursor!r}")
+
+    async def collect_items(paginator: AsyncPaginator[int]) -> list[int]:
+        return [item async for item in paginator.iter_items()]
+
+    async def run() -> tuple[Page[int], list[Page[int]], list[int], list[int]]:
+        paginator = AsyncPaginator[int](fetch=fetch)
+        first = await paginator.first_page()
+        assert first.next_cursor == "second"
+        empty = paginator.from_cursor(None)
+        empty_first = await empty.first_page()
+        empty_pages = [page async for page in empty]
+        assert requested == [None]
+        resumed = await collect_items(empty.from_cursor("second"))
+        chained = await collect_items(empty.from_cursor(None).from_cursor("second"))
+        return empty_first, empty_pages, resumed, chained
+
+    empty_first, empty_pages, resumed, chained = asyncio.run(run())
+    assert empty_first == Page(items=(), has_more=False)
+    assert empty_pages == []
+    assert resumed == [2]
+    assert chained == [2]
+    assert requested == [None, "second", "second"]
 
 
 def test_keyset_cursor_round_trip() -> None:
