@@ -1,3 +1,4 @@
+# pyright: reportPrivateUsage=false
 import asyncio
 import json
 from collections.abc import AsyncGenerator, Awaitable, Callable
@@ -250,3 +251,36 @@ def test_subscribe_after_manager_close_raises() -> None:
             await mgr.subscribe()
 
     asyncio.run(run())
+
+
+def test_connection_stays_open_without_text_ping_frames() -> None:
+    accepts = 0
+
+    async def handler(ws: ServerConnection) -> None:
+        nonlocal accepts
+        accepts += 1
+        pong = await ws.ping()
+        await pong
+        await ws.send(json.dumps(_game_frame(99)))
+        async for _ in ws:
+            pass
+
+    async def run() -> int:
+        async with ws_server(handler) as url:
+            mgr = SportsStreamManager(url=url)
+            # Exercise multiple watchdog ticks while the server uses protocol
+            # ping frames and never sends a text "ping".
+            mgr._connection._watchdog_interval_s = 0.02
+            try:
+                handle = await mgr.subscribe()
+                event = await asyncio.wait_for(handle.__aiter__().__anext__(), timeout=2.0)
+                assert isinstance(event, SportsResultEvent)
+                assert event.payload.game_id == 99
+                await asyncio.sleep(0.15)
+                assert mgr.is_open is True
+                await handle.close()
+            finally:
+                await mgr.close()
+        return accepts
+
+    assert asyncio.run(run()) == 1

@@ -33,8 +33,9 @@ class SportsStreamManager:
 
     The server streams immediately on connection open; the client never
     sends a subscribe frame. Every subscriber receives every event — there
-    is no per-subscription filtering on the wire. Heartbeat is
-    server-initiated: server pings, client pongs.
+    is no per-subscription filtering on the wire. Protocol keepalive runs on
+    the WebSocket connection; incoming text ``"ping"`` frames are answered
+    with ``"pong"``.
     """
 
     def __init__(

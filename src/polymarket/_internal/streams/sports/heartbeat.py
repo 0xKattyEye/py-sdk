@@ -1,40 +1,28 @@
 import asyncio
 import contextlib
-import time
-from collections.abc import Callable
 
 from polymarket._internal.ws.heartbeat import SendText
 
-SPORTS_HEARTBEAT_STALE_S = 30.0
 _PING = "ping"
 _PONG = "pong"
 
 
 class SportsWebSocketHeartbeat:
-    """Server-initiated heartbeat for the Sports stream.
+    """Text ping responder for the Sports stream.
 
-    The server sends raw text ``"ping"`` (lowercase). The client must reply
-    with raw text ``"pong"`` (lowercase). The connection is considered stale
-    if no ping has been received within ``stale_s`` seconds.
+    The Sports WebSocket server uses WebSocket protocol PING/PONG frames for
+    keepalive, which ``websockets`` handles directly via its built-in
+    ``ping_interval`` and ``ping_timeout``. If a raw text ``"ping"`` frame
+    (lowercase) arrives, the client still replies with raw text ``"pong"``.
+    Absence of text pings does not mark the connection stale.
     """
 
-    def __init__(
-        self,
-        *,
-        stale_s: float = SPORTS_HEARTBEAT_STALE_S,
-        clock: Callable[[], float] = time.monotonic,
-    ) -> None:
-        if stale_s <= 0:
-            raise ValueError("stale_s must be positive")
-        self._stale_s = stale_s
-        self._clock = clock
+    def __init__(self) -> None:
         self._send: SendText | None = None
-        self._last_ping: float = 0.0
         self._pending_pongs: set[asyncio.Task[bool]] = set()
 
     async def start(self, send: SendText) -> None:
         self._send = send
-        self._last_ping = self._clock()
 
     async def stop(self) -> None:
         self._send = None
@@ -51,7 +39,6 @@ class SportsWebSocketHeartbeat:
     def handle(self, message: str) -> bool:
         if message != _PING:
             return False
-        self._last_ping = self._clock()
         send = self._send
         if send is not None:
             task = asyncio.create_task(_send_pong(send))
@@ -60,7 +47,7 @@ class SportsWebSocketHeartbeat:
         return True
 
     def is_stale(self, now: float) -> bool:
-        return now - self._last_ping > self._stale_s
+        return False
 
 
 async def _send_pong(send: SendText) -> bool:
